@@ -1,0 +1,137 @@
+# Builds Time Architect for Windows, macOS (universal) and Linux from the private source repo
+# atij666studio/time-architect, and (optionally) publishes the installers as a GitHub Release here.
+# The source is fetched with a read-only deploy key (secret SOURCE_DEPLOY_KEY); it is compiled
+# here but never uploaded. Only installers and portable zips are published.
+#   gh workflow run build -R atij666studio/time-architect-releases -f ref=main -f release=true
+
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Source branch, tag or commit to build"
+        default: "main"
+      release:
+        description: "Publish a GitHub Release with the installers"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, name: Windows }
+          - { os: macos-15, name: macOS }
+          - { os: ubuntu-22.04, name: Linux }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: atij666studio/time-architect
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"
+          else V="$(sed -n 's/^project(TimeArchitect VERSION \([0-9.]*\).*/\1/p' cpp/CMakeLists.txt)"; fi
+          echo "VER=$V" >> "$GITHUB_ENV"
+
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev \
+            libxrender-dev libgl1-mesa-dev xvfb ninja-build
+
+      - name: Configure
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then GEN="-G Ninja"; else GEN=""; fi
+          cmake -S cpp -B build $GEN -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        shell: bash
+        run: |
+          TARGETS="TimeArchitect_VST3 TimeArchitect_CLAP TimeArchitect_LV2 TimeArchitect_Standalone ta_render ta_test ta_snapshot"
+          if [ "$RUNNER_OS" = "macOS" ]; then TARGETS="$TARGETS TimeArchitect_AU"; fi
+          cmake --build build --config Release --parallel 4 --target $TARGETS
+
+      - name: Tests
+        shell: bash
+        run: |
+          T=build/Release/ta_test; [ -f "$T" ] || [ -f "$T.exe" ] || T=build/ta_test
+          "$T" demos/stems/guitar.wav
+          S=$(find build -name "ta_snapshot" -o -name "ta_snapshot.exe" | grep -v "\.dir" | head -1)
+          if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a "$S" selftest; else "$S" selftest; fi
+
+      - name: Package (portable zip)
+        shell: bash
+        run: |
+          bash scripts/package.sh build "TimeArchitect-${{ matrix.name }}"
+          mkdir -p out && mv "TimeArchitect-${{ matrix.name }}.zip" "out/TimeArchitect-$VER-${{ matrix.name }}.zip"
+
+      - name: Installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /Q "/DSrc=..\..\TimeArchitect-Windows" "/DAppVersion=$env:VER" installer\windows\TimeArchitect.iss
+          Move-Item "dist\TimeArchitect-$env:VER-Windows-Setup.exe" out\
+
+      - name: Installer (macOS)
+        if: runner.os == 'macOS'
+        run: bash installer/macos/build_pkg.sh TimeArchitect-macOS "$VER" "out/TimeArchitect-$VER-macOS.pkg"
+
+      - name: Installer (Linux)
+        if: runner.os == 'Linux'
+        run: bash installer/linux/build_deb.sh TimeArchitect-Linux "$VER" "out/time-architect_${VER}_amd64.deb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TimeArchitect-${{ matrix.name }}
+          path: out/*
+
+  release:
+    if: inputs.release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Version
+        run: |
+          f=$(ls artifacts/*/TimeArchitect-*-Windows-Setup.exe | head -1)
+          v=$(basename "$f" -Windows-Setup.exe); v="${v#TimeArchitect-}"
+          echo "VER=$v" >> "$GITHUB_ENV"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VER }}
+          name: Time Architect ${{ env.VER }}
+          body: |
+            **Time Architect** by ATIJ STUDIO. Free, no account or sign-up.
+
+            | System | Installer | Formats |
+            |---|---|---|
+            | Windows 10/11 (64-bit) | `TimeArchitect-${{ env.VER }}-Windows-Setup.exe` | VST3, CLAP, LV2, Standalone |
+            | macOS (Apple Silicon + Intel) | `TimeArchitect-${{ env.VER }}-macOS.pkg` | VST3, AU, CLAP, LV2, Standalone |
+            | Linux (Debian / Ubuntu) | the `.deb` | VST3, CLAP, LV2, Standalone |
+
+            Other Linux distributions: download the Linux zip, unzip and run `./install.sh`.
+            The zips are portable copies of everything.
+
+            The installers aren't code-signed. Windows: if SmartScreen appears, click **More info > Run anyway**.
+            macOS: if it says the installer can't be opened, go to System Settings > Privacy & Security and click **Open Anyway**.
+          files: artifacts/*/*
