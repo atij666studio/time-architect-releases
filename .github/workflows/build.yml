@@ -116,6 +116,19 @@ jobs:
           f=$(ls artifacts/*/TimeArchitect-*-Windows-Setup.exe | head -1)
           v=$(basename "$f" -Windows-Setup.exe); v="${v#TimeArchitect-}"
           echo "VER=$v" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          repository: atij666studio/time-architect
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+      - name: User manual (PDF)
+        run: |
+          python3 src/scripts/build_manual.py
+          PDF="src/docs/manual/Time Architect Manual.pdf"
+          mkdir -p artifacts/manual
+          cp "$PDF" "artifacts/manual/TimeArchitect-${VER}-User-Manual.pdf"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.VER }}
